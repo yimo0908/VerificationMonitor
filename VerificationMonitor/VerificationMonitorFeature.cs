@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Game.Gui.Dtr;
 using Dalamud.Game.Text.SeStringHandling;
@@ -25,6 +26,13 @@ internal sealed class VerificationMonitorFeature : IDisposable
 
     private static readonly VerificationTarget[] Targets =
     [
+        new(
+            "AEAssist",
+            "AEAssistV3",
+            ReaderKind.AeAssist,
+            "认证频道",
+            "discord://-/channels/1191648233454313482/1317876027698974761",
+            "https://discord.com/channels/1191648233454313482/1317876027698974761"),
         new(
             "Daily Routines",
             "DailyRoutines",
@@ -63,10 +71,10 @@ internal sealed class VerificationMonitorFeature : IDisposable
         new(
             "Kodakku Assist",
             "KodakkuAssist",
-            ReaderKind.NekoVerifier,
-            "Kodakku_Bot",
-            "discord://-/users/1294534980499804202",
-            "https://discord.com/users/1294534980499804202"),
+            ReaderKind.KodakkuAssist,
+            null,
+            null,
+            null),
         new(
             "OmniToolbox",
             "OmniToolbox",
@@ -82,6 +90,8 @@ internal sealed class VerificationMonitorFeature : IDisposable
     private DateTimeOffset nextRefreshAt = DateTimeOffset.MinValue;
     private DateTimeOffset lastRefreshAt = DateTimeOffset.MinValue;
     private bool discordWindowOpen;
+    private const string KodakkuVerifyTabName = "VerifyTabName";
+    private int pendingKodakkuFrames;
 
     public VerificationMonitorFeature()
     {
@@ -99,6 +109,7 @@ internal sealed class VerificationMonitorFeature : IDisposable
 
     public void Update()
     {
+        ApplyPendingKodakkuTab();
         ApplyEntryVisibility();
         if (!Plugin.Config.VerificationMonitor.Enabled || DateTimeOffset.Now < nextRefreshAt)
             return;
@@ -122,7 +133,7 @@ internal sealed class VerificationMonitorFeature : IDisposable
         Plugin.DrawHelp(
             "统一读取已加载插件的验证到期时间，不提交验证码或执行自动验证。每 30 秒刷新一次；到期前 2 天只提醒一次，同一到期时间不会重复提醒。\n" +
             "绿：正常　黄：2 天内到期　红：已过期　灰：状态不完整。\n" +
-            "点击服务器信息栏状态点可打开各插件的 Discord 认证入口。");
+            "点击服务器信息栏状态点可打开验证入口。Kodakku Assist 打开游戏内认证页，其他插件打开 Discord。");
 
         DrawCheckbox(
             "在服务器信息栏显示状态点",
@@ -186,7 +197,7 @@ internal sealed class VerificationMonitorFeature : IDisposable
         }
 
         Plugin.DrawWrapped(
-            "第一列打开插件设置；右侧 Discord 按钮会优先唤起客户端，客户端不可用时改用浏览器打开。");
+            "第一列打开插件设置。Kodakku Assist 打开游戏内认证页；其他插件优先唤起 Discord 客户端，打不开时改用浏览器。");
         ImGui.Separator();
 
         var installedTargets = Targets
@@ -213,9 +224,19 @@ internal sealed class VerificationMonitorFeature : IDisposable
                 ImGui.EndDisabled();
 
             ImGui.SameLine(350f);
-            if (target.DiscordName != null &&
-                target.DiscordUri != null &&
-                target.WebUrl != null)
+            if (target.Reader == ReaderKind.KodakkuAssist)
+            {
+                var canOpenAuth = installedPlugin is { IsLoaded: true };
+                if (!canOpenAuth)
+                    ImGui.BeginDisabled();
+                if (ImGui.Button("打开认证界面") && installedPlugin != null)
+                    QueueKodakkuAuth(installedPlugin);
+                if (!canOpenAuth)
+                    ImGui.EndDisabled();
+            }
+            else if (target.DiscordName != null &&
+                     target.DiscordUri != null &&
+                     target.WebUrl != null)
             {
                 if (ImGui.Button($"打开 {target.DiscordName}"))
                     OpenDiscordTarget(target, target.DiscordUri, target.WebUrl);
@@ -242,6 +263,414 @@ internal sealed class VerificationMonitorFeature : IDisposable
         }
 
         ImGui.End();
+    }
+
+    private void QueueKodakkuAuth(IExposedPlugin plugin)
+    {
+        pendingKodakkuFrames = 20;
+        try
+        {
+            ShowKodakkuVerifyTab(plugin);
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, "Failed to open the Kodakku Assist auth page.");
+            OpenPluginSettings(plugin);
+        }
+    }
+
+    private void ApplyPendingKodakkuTab()
+    {
+        if (pendingKodakkuFrames <= 0)
+            return;
+
+        var windowType = FindKodakkuWindow();
+        if (windowType != null)
+            SetKodakkuTab(windowType, KodakkuVerifyTabName);
+
+        pendingKodakkuFrames--;
+    }
+
+    private static void ShowKodakkuVerifyTab(IExposedPlugin plugin)
+    {
+        var windowType = FindKodakkuWindow();
+        if (windowType == null)
+        {
+            OpenPluginSettings(plugin);
+            return;
+        }
+
+        var instance = KodakkuWindowInstance(windowType);
+        if (instance == null)
+        {
+            OpenPluginSettings(plugin);
+            windowType = FindKodakkuWindow() ?? windowType;
+            instance = KodakkuWindowInstance(windowType);
+        }
+
+        if (instance != null)
+            RevealKodakkuWindow(instance);
+
+        SelectKodakkuTab(windowType, KodakkuVerifyTabName);
+    }
+
+    private static void RevealKodakkuWindow(object instance)
+    {
+        var isOpen = FindProperty(instance.GetType(), "IsOpen");
+        if (isOpen?.GetValue(instance) is true)
+        {
+            FindMethod(instance.GetType(), "OnOpen")?.Invoke(instance, null);
+            return;
+        }
+
+        var toggle = FindMethod(instance.GetType(), "Toggle");
+        if (toggle != null)
+            toggle.Invoke(instance, null);
+        else
+            isOpen?.SetValue(instance, true);
+    }
+
+    private static Type? FindKodakkuWindow()
+    {
+        const string typeName = "KodakkuAssist.Module.UI.Config.ConfigWindow";
+        Type? best = null;
+        var bestVersion = new Version(0, 0);
+        foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (assembly.GetName().Name?.Equals("KodakkuAssist", StringComparison.OrdinalIgnoreCase) != true)
+                continue;
+
+            Type? type;
+            try
+            {
+                type = assembly.GetType(typeName);
+            }
+            catch (Exception)
+            {
+                continue;
+            }
+
+            if (type == null)
+                continue;
+
+            var version = assembly.GetName().Version ?? bestVersion;
+            if (best == null || version >= bestVersion)
+            {
+                best = type;
+                bestVersion = version;
+            }
+        }
+
+        return best ?? FindType(typeName);
+    }
+
+    private static PropertyInfo? FindProperty(Type type, string name)
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        for (var current = type; current != null; current = current.BaseType)
+        {
+            var property = current.GetProperty(name, flags | BindingFlags.DeclaredOnly);
+            if (property != null)
+                return property;
+        }
+
+        return null;
+    }
+
+    private static MethodInfo? FindMethod(Type type, string name)
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        for (var current = type; current != null; current = current.BaseType)
+        {
+            var method = current.GetMethod(name, flags | BindingFlags.DeclaredOnly, null, Type.EmptyTypes, null);
+            if (method != null)
+                return method;
+        }
+
+        return null;
+    }
+
+    private static object? KodakkuWindowInstance(Type windowType)
+    {
+        return windowType
+            .GetProperty(
+                "Instance",
+                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+            ?.GetValue(null);
+    }
+
+    private static void SelectKodakkuTab(Type windowType, string tabName)
+    {
+        if (tabName.Length == 0)
+            return;
+
+        const BindingFlags flags =
+            BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        var select = windowType
+            .GetMethods(flags)
+            .FirstOrDefault(method =>
+                method.Name == "SelectTab" &&
+                method.GetParameters() is [{ ParameterType: var parameter }] &&
+                parameter == typeof(string));
+        if (select != null)
+        {
+            var target = select.IsStatic ? null : KodakkuWindowInstance(windowType);
+            if (select.IsStatic || target != null)
+            {
+                select.Invoke(target, [tabName]);
+                return;
+            }
+        }
+
+        SetKodakkuTab(windowType, tabName);
+    }
+
+    private static void SetKodakkuTab(Type windowType, string tabName)
+    {
+        if (tabName.Length == 0)
+            return;
+
+        windowType
+            .GetField(
+                "CurrentTabName",
+                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+            ?.SetValue(null, tabName);
+    }
+
+    private static readonly Dictionary<short, OperandType> IlOperands = CreateIlOperands();
+
+    private static Dictionary<short, OperandType> CreateIlOperands()
+    {
+        var map = new Dictionary<short, OperandType>();
+        foreach (var field in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
+        {
+            if (field.GetValue(null) is OpCode op)
+                map[op.Value] = op.OperandType;
+        }
+
+        return map;
+    }
+
+    private static bool TryReadKodakkuVerifyTab(Type windowType, out string tabName)
+    {
+        tabName = "";
+        var draw = windowType.GetMethod(
+            "DrawMainContent",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        var il = draw?.GetMethodBody()?.GetILAsByteArray();
+        if (draw == null || il == null)
+            return false;
+
+        var verifyTokens = windowType.Assembly
+            .GetType("KodakkuAssist.Module.UI.Config.VerifyTab.VerifyTab")?
+            .GetMethods(
+                BindingFlags.Instance |
+                BindingFlags.Static |
+                BindingFlags.Public |
+                BindingFlags.NonPublic)
+            .Where(method => method.Name == "Draw")
+            .Select(method => method.MetadataToken)
+            .ToHashSet();
+        if (verifyTokens == null || verifyTokens.Count == 0)
+            return false;
+
+        var numbers = new Stack<int>();
+        int? key = null;
+        FieldInfo? holder = null;
+        FieldInfo? encodedField = null;
+        MethodInfo? decode = null;
+        var ip = 0;
+        while (ip < il.Length)
+        {
+            var code = (int)il[ip++];
+            if (code == 0xFE)
+            {
+                if (ip >= il.Length)
+                    break;
+                code = 0xFE00 | il[ip++];
+            }
+
+            if (!IlOperands.TryGetValue((short)code, out var kind))
+                break;
+
+            var token = 0;
+            var branch = int.MinValue;
+            switch (kind)
+            {
+                case OperandType.InlineNone:
+                    break;
+                case OperandType.ShortInlineBrTarget:
+                    branch = (sbyte)il[ip];
+                    ip++;
+                    break;
+                case OperandType.ShortInlineI:
+                case OperandType.ShortInlineVar:
+                    if (code == 0x1F)
+                        numbers.Push((sbyte)il[ip]);
+                    ip++;
+                    break;
+                case OperandType.InlineVar:
+                    ip += 2;
+                    break;
+                case OperandType.InlineBrTarget:
+                    branch = BitConverter.ToInt32(il, ip);
+                    ip += 4;
+                    break;
+                case OperandType.InlineI:
+                    if (code == 0x20)
+                        numbers.Push(BitConverter.ToInt32(il, ip));
+                    ip += 4;
+                    break;
+                case OperandType.ShortInlineR:
+                    ip += 4;
+                    break;
+                case OperandType.InlineField:
+                case OperandType.InlineMethod:
+                case OperandType.InlineSig:
+                case OperandType.InlineString:
+                case OperandType.InlineTok:
+                case OperandType.InlineType:
+                    token = BitConverter.ToInt32(il, ip);
+                    ip += 4;
+                    break;
+                case OperandType.InlineI8:
+                case OperandType.InlineR:
+                    ip += 8;
+                    break;
+                case OperandType.InlineSwitch:
+                    var count = BitConverter.ToInt32(il, ip);
+                    ip += 4;
+                    if (count > 0)
+                        ip += count * 4;
+                    break;
+                default:
+                    return false;
+            }
+
+            if (ip > il.Length)
+                break;
+
+            switch (code)
+            {
+                case 0x07:
+                    numbers.Clear();
+                    key = null;
+                    holder = null;
+                    encodedField = null;
+                    decode = null;
+                    break;
+                case 0x15:
+                    numbers.Push(-1);
+                    break;
+                case >= 0x16 and <= 0x1E:
+                    numbers.Push(code - 0x16);
+                    break;
+                case 0x58 or 0x59 or 0x5A or 0x5B or 0x5D or 0x5F or 0x60 or 0x61 or 0x62 or 0x63 or 0x64
+                    when numbers.Count >= 2 && encodedField == null:
+                    var right = numbers.Pop();
+                    var left = numbers.Pop();
+                    numbers.Push(code switch
+                    {
+                        0x58 => left + right,
+                        0x59 => left - right,
+                        0x5A => left * right,
+                        0x5B => right == 0 ? 0 : left / right,
+                        0x5D => right == 0 ? 0 : left % right,
+                        0x5F => left & right,
+                        0x60 => left | right,
+                        0x61 => left ^ right,
+                        0x62 => left << right,
+                        0x63 => left >> right,
+                        _ => (int)((uint)left >> right),
+                    });
+                    break;
+                case 0x65 or 0x66 when numbers.Count >= 1 && encodedField == null:
+                    var value = numbers.Pop();
+                    numbers.Push(code == 0x65 ? -value : ~value);
+                    break;
+                case 0x7E:
+                    holder = draw.Module.ResolveField(token);
+                    if (numbers.Count > 0)
+                        key = numbers.Peek();
+                    break;
+                case 0x7B:
+                    encodedField = draw.Module.ResolveField(token);
+                    break;
+                case 0x61 when encodedField != null && numbers.Count > 0:
+                    key = numbers.Pop();
+                    break;
+                case 0x28 when encodedField != null && decode == null:
+                    if (draw.Module.ResolveMethod(token) is MethodInfo method)
+                        decode = method;
+                    break;
+                case 0x2D or 0x3A when IsVerifyCall(il, ip + branch, verifyTokens) &&
+                                      key != null &&
+                                      holder != null &&
+                                      encodedField != null &&
+                                      decode != null:
+                    if (DecodeKodakkuTab(holder, encodedField, decode, key.Value) is string name)
+                    {
+                        tabName = name;
+                        return true;
+                    }
+
+                    break;
+            }
+        }
+
+        return false;
+    }
+
+    private static string? DecodeKodakkuTab(
+        FieldInfo holder,
+        FieldInfo encodedField,
+        MethodInfo decode,
+        int key)
+    {
+        var encoded = encodedField.GetValue(holder.GetValue(null));
+        var arg = key ^ encoded switch
+        {
+            int number => number,
+            uint number => unchecked((int)number),
+            _ => (int?)null,
+        };
+        if (arg == null)
+            return null;
+
+        try
+        {
+            return decode.Invoke(null, [arg.Value]) as string;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsVerifyCall(byte[] il, int offset, HashSet<int> verifyTokens)
+    {
+        if (offset < 0 || offset + 4 >= il.Length || il[offset] != 0x28)
+            return false;
+
+        return verifyTokens.Contains(BitConverter.ToInt32(il, offset + 1));
+    }
+
+    private static Type? FindType(string fullName)
+    {
+        foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            try
+            {
+                var type = assembly.GetType(fullName);
+                if (type != null)
+                    return type;
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        return null;
     }
 
     private static void OpenPluginSettings(IExposedPlugin plugin)
@@ -372,22 +801,30 @@ internal sealed class VerificationMonitorFeature : IDisposable
 
         try
         {
+            var assemblyName = target.Reader == ReaderKind.AeAssist
+                ? "AEAssist"
+                : target.InternalName;
             var assemblyCandidates = AppDomain.CurrentDomain.GetAssemblies()
                 .Where(candidate => candidate.GetName().Name?.Equals(
-                    target.InternalName,
+                    assemblyName,
                     StringComparison.OrdinalIgnoreCase) == true)
                 .OrderByDescending(candidate => candidate.GetName().Version)
                 .ToArray();
-            var assembly = assemblyCandidates.FirstOrDefault(candidate =>
-                               GetPluginInstance(exposedPlugin, candidate) != null) ??
-                           assemblyCandidates.FirstOrDefault();
+            var assembly = target.Reader == ReaderKind.AeAssist
+                ? assemblyCandidates.FirstOrDefault()
+                : assemblyCandidates.FirstOrDefault(candidate =>
+                      GetPluginInstance(exposedPlugin, candidate) != null) ??
+                  assemblyCandidates.FirstOrDefault();
             if (assembly == null)
                 return GetCachedOrUnavailable(target, VerificationStatus.Unavailable);
 
             var result = target.Reader switch
             {
                 ReaderKind.DailyRoutines => ReadDailyRoutines(assembly),
-                ReaderKind.NekoVerifier => ReadNekoVerifier(assembly),
+                ReaderKind.NekoVerifier => ReadNekoVerifier(assembly) ??
+                                            ReadUpdatedNekoAuth(assembly, exposedPlugin),
+                ReaderKind.KodakkuAssist => ReadKodakkuAssist(assembly),
+                ReaderKind.AeAssist => ReadAeAssist(assembly),
                 ReaderKind.OmniToolbox => ReadOmniToolbox(assembly, exposedPlugin),
                 _ => null,
             };
@@ -626,6 +1063,361 @@ internal sealed class VerificationMonitorFeature : IDisposable
         return expiry.Year >= DateTimeOffset.Now.Year + 20
             ? new ExpiryReadResult(null, true)
             : new ExpiryReadResult(expiry);
+    }
+
+    private static ExpiryReadResult? ReadUpdatedNekoAuth(
+        Assembly assembly,
+        object exposedPlugin)
+    {
+        var managerType = assembly.GetType("FFXIVPVPAuto.Verification.VerifyManager");
+        if (managerType != null)
+            return ReadPvpAuto(assembly, managerType);
+
+        return ReadObfuscatedExpiry(assembly, exposedPlugin);
+    }
+
+    private static ExpiryReadResult? ReadPvpAuto(Assembly assembly, Type managerType)
+    {
+        const BindingFlags flags =
+            BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        var manager = managerType.GetProperty("Instance", flags)?.GetValue(null);
+        var expiries = new List<DateTimeOffset>();
+        if (manager?.GetType().GetProperty("Credentials", flags)?.GetValue(manager) is IEnumerable credentials)
+        {
+            foreach (var credential in credentials)
+            {
+                if (credential?.GetType().GetProperty("ExpiredTime", flags)?.GetValue(credential) is DateTime expired &&
+                    expired.Year >= 2000)
+                {
+                    expiries.Add(ToDateTimeOffset(expired));
+                }
+            }
+        }
+
+        if (expiries.Count > 0)
+            return ToExpiryResult(expiries.Max());
+
+        var auth = assembly.GetType("FFXIVPVPAuto.Verification.AuthState");
+        var effective = auth?.GetProperty("IsEffectivelyAuthorized", flags)?.GetValue(null) as bool?;
+        if (auth?.GetProperty("FallbackExpiresAt", flags)?.GetValue(null) is DateTimeOffset fallback &&
+            fallback.Year >= 2000 &&
+            effective == true)
+        {
+            return ToExpiryResult(fallback);
+        }
+
+        var testCode = auth?.GetProperty("TestCode", flags)?.GetValue(null);
+        if (testCode?.GetType().GetProperty("IsAuthorized", flags)?.GetValue(testCode) as bool? == true)
+        {
+            var qualification = testCode.GetType().GetProperty("QualificationExpiresAt", flags)?.GetValue(testCode);
+            var pending = testCode.GetType().GetProperty("PendingExpiresAt", flags)?.GetValue(testCode);
+            var testExpiry = qualification as DateTimeOffset? ?? pending as DateTimeOffset?;
+            if (testExpiry is { Year: >= 2000 })
+                return ToExpiryResult(testExpiry.Value);
+        }
+
+        if (effective == true)
+            return new ExpiryReadResult(null, IsValidWithoutExpiry: true);
+
+        var nekoStatus = auth?.GetProperty("NekoStatus", flags)?.GetValue(null)?.ToString();
+        return nekoStatus is "Unavailable" or "Rejected"
+            ? new ExpiryReadResult(null, IsServiceUnavailable: true)
+            : null;
+    }
+
+    private static ExpiryReadResult? ReadObfuscatedExpiry(
+        Assembly assembly,
+        object exposedPlugin)
+    {
+        foreach (var type in SafeGetTypes(assembly))
+        {
+            foreach (var field in type.GetFields(
+                         BindingFlags.Static |
+                         BindingFlags.Public |
+                         BindingFlags.NonPublic |
+                         BindingFlags.DeclaredOnly))
+            {
+                if (!IsAuthSnapshot(field.FieldType))
+                    continue;
+
+                object? staticValue = null;
+                try
+                {
+                    staticValue = field.GetValue(null);
+                }
+                catch (Exception)
+                {
+                }
+
+                var read = ReadOffsetExpiry(staticValue);
+                if (read != null)
+                    return read;
+            }
+        }
+
+        var plugin = GetPluginInstance(exposedPlugin, assembly);
+        if (plugin == null)
+            return null;
+
+        var snapshot = FindInObjectGraph(
+            plugin,
+            value => IsAuthSnapshot(value.GetType()),
+            assembly.GetName().Name ?? string.Empty);
+        return ReadOffsetExpiry(snapshot);
+    }
+
+    private static bool IsAuthSnapshot(Type type)
+    {
+        if (!type.IsClass || type.IsAbstract || type.IsInterface)
+            return false;
+
+        var properties = type.GetProperties(
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        return properties.Count(property => property.PropertyType == typeof(DateTimeOffset?)) == 1 &&
+               properties.Count(property => property.PropertyType == typeof(bool)) >= 2 &&
+               properties.Any(property => property.PropertyType == typeof(string));
+    }
+
+    private static ExpiryReadResult? ReadOffsetExpiry(object? value)
+    {
+        if (value == null)
+            return null;
+
+        const BindingFlags flags =
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        DateTimeOffset? checkedAt = null;
+        foreach (var property in value.GetType().GetProperties(flags))
+        {
+            if (property.PropertyType == typeof(DateTimeOffset?) &&
+                property.GetValue(value) is DateTimeOffset offset &&
+                offset.Year >= 2000)
+            {
+                checkedAt = offset;
+            }
+        }
+
+        var expiries = new List<DateTimeOffset>();
+        foreach (var property in value.GetType().GetProperties(flags))
+            CollectListedExpiries(property.GetValue(value), checkedAt, expiries);
+        foreach (var field in GetAllFields(value.GetType()))
+            CollectListedExpiries(TryGetValue(field, value), checkedAt, expiries);
+
+        return expiries.Count == 0 ? null : ToExpiryResult(expiries.Max());
+    }
+
+    private static void CollectListedExpiries(
+        object? source,
+        DateTimeOffset? checkedAt,
+        List<DateTimeOffset> expiries)
+    {
+        if (source is not IEnumerable items || source is string)
+            return;
+
+        foreach (var item in items)
+        {
+            if (item == null || item is string)
+                continue;
+
+            foreach (var field in GetAllFields(item.GetType()))
+            {
+                var expiry = ToCandidateExpiry(TryGetValue(field, item));
+                if (expiry == null)
+                    continue;
+                if (checkedAt != null &&
+                    (expiry.Value - checkedAt.Value).Duration() <= TimeSpan.FromMinutes(2))
+                {
+                    continue;
+                }
+
+                expiries.Add(expiry.Value);
+            }
+        }
+    }
+
+    private static DateTimeOffset? ToCandidateExpiry(object? raw)
+    {
+        var expiry = ToUnixExpiry(raw);
+        if (expiry == null && raw is long ticks && ticks > 1_000_000_000_000_000L)
+        {
+            try
+            {
+                var date = new DateTime(ticks, DateTimeKind.Utc);
+                if (date.Year >= 2000)
+                    expiry = new DateTimeOffset(date);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+            }
+        }
+
+        if (expiry == null && raw is DateTime dateTime && dateTime.Year >= 2000)
+            expiry = ToDateTimeOffset(dateTime);
+        if (expiry == null && raw is DateTimeOffset offset && offset.Year >= 2000)
+            expiry = offset;
+        return expiry is { Year: >= 2000 } ? expiry : null;
+    }
+
+    private static ExpiryReadResult ToExpiryResult(DateTimeOffset expiry) =>
+        expiry.Year >= DateTimeOffset.Now.Year + 20
+            ? new ExpiryReadResult(null, true)
+            : new ExpiryReadResult(expiry);
+
+    private static ExpiryReadResult? ReadAeAssist(Assembly assembly)
+    {
+        const BindingFlags flags =
+            BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        var holder = SafeGetTypes(assembly).FirstOrDefault(type =>
+            type.Namespace == "AEAssist.Verify" &&
+            type.GetField("Instance", flags)?.FieldType == type &&
+            type.GetField("VerifyResponse", flags) != null);
+        var instance = holder?.GetField("Instance", flags)?.GetValue(null);
+        var response = holder == null || instance == null
+            ? null
+            : holder.GetField("VerifyResponse", flags)?.GetValue(instance);
+        var expireTime = response?.GetType().GetProperty("ExpireTime", flags)?.GetValue(response);
+        var expiry = ToUnixExpiry(expireTime);
+        if (expiry == null && expireTime is long ticks && ticks > 1_000_000_000_000_000L)
+        {
+            try
+            {
+                var date = new DateTime(ticks, DateTimeKind.Utc);
+                if (date.Year >= 2000)
+                    expiry = new DateTimeOffset(date);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+            }
+        }
+
+        if (expiry != null)
+        {
+            return expiry.Value.Year >= DateTimeOffset.UtcNow.Year + 20
+                ? new ExpiryReadResult(null, IsIndefinite: true)
+                : new ExpiryReadResult(expiry);
+        }
+
+        return ReadAeVerifiedFlag(assembly);
+    }
+
+    private static ExpiryReadResult? ReadAeVerifiedFlag(Assembly assembly)
+    {
+        var resolve = assembly.GetType("AEAssist.Core", false)
+            ?.GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .FirstOrDefault(method =>
+                method.Name == "Resolve" &&
+                method.IsGenericMethodDefinition &&
+                method.GetParameters().Length == 0);
+        var verifierType = SafeGetTypes(assembly).FirstOrDefault(type =>
+            type.Namespace == "AEAssist.Verify" &&
+            type.GetProperty(
+                "Verified",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                ?.PropertyType == typeof(bool) &&
+            type.GetField(
+                "Requesting",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                ?.FieldType == typeof(bool));
+        if (resolve == null || verifierType == null)
+            return null;
+
+        object? verifier;
+        try
+        {
+            verifier = resolve.MakeGenericMethod(verifierType).Invoke(null, null);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+
+        var verified = verifierType.GetProperty(
+                "Verified",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            ?.GetValue(verifier) as bool?;
+        return verified == true
+            ? new ExpiryReadResult(null, IsValidWithoutExpiry: true)
+            : null;
+    }
+
+    private static ExpiryReadResult? ReadKodakkuAssist(Assembly assembly)
+    {
+        var auth = assembly.GetType("KodakkuAssist.Module.Verify.AuthManager");
+        if (auth == null)
+            return ReadNekoVerifier(assembly);
+
+        const BindingFlags flags =
+            BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        var result = auth.GetProperty("Result", flags)?.GetValue(null) as string;
+        var expiry = ReadKodakkuExpiry(auth);
+        if (expiry != null)
+        {
+            return expiry.Value.Year >= DateTimeOffset.UtcNow.Year + 20
+                ? new ExpiryReadResult(null, IsIndefinite: true)
+                : new ExpiryReadResult(expiry);
+        }
+
+        if (ReadStaticBool(auth, "Authorized") == true ||
+            ReadStaticBool(auth, "OfflineAuthorized") == true)
+        {
+            return new ExpiryReadResult(null, IsValidWithoutExpiry: true);
+        }
+
+        if (ReadStaticBool(auth, "Live") == false &&
+            result is not ("expired" or "revoked" or "blocked" or "binding_mismatch"))
+        {
+            return new ExpiryReadResult(null, IsServiceUnavailable: true);
+        }
+
+        return null;
+    }
+
+    private static DateTimeOffset? ReadKodakkuExpiry(Type auth)
+    {
+        const BindingFlags flags =
+            BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        var fromUnix = ToUnixExpiry(auth.GetProperty("ExpiresAt", flags)?.GetValue(null));
+        if (fromUnix != null)
+            return fromUnix;
+
+        return auth.GetProperty("ExpireTime", flags)?.GetValue(null) switch
+        {
+            DateTime date when date.Year >= 2000 => ToDateTimeOffset(date),
+            DateTimeOffset offset when offset.Year >= 2000 => offset,
+            _ => null,
+        };
+    }
+
+    private static bool? ReadStaticBool(Type type, string name)
+    {
+        const BindingFlags flags =
+            BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        return type.GetProperty(name, flags)?.GetValue(null) as bool?;
+    }
+
+    private static DateTimeOffset? ToUnixExpiry(object? value)
+    {
+        var unix = value switch
+        {
+            long number => number,
+            int number => number,
+            uint number => number,
+            ulong number when number <= long.MaxValue => (long)number,
+            _ => 0L,
+        };
+        if (unix <= 0)
+            return null;
+        if (unix > 10_000_000_000)
+            unix /= 1000;
+
+        try
+        {
+            var expiry = DateTimeOffset.FromUnixTimeSeconds(unix);
+            return expiry.Year >= 2000 ? expiry : null;
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return null;
+        }
     }
 
     private static ExpiryReadResult? ReadOmniToolbox(
@@ -1051,6 +1843,8 @@ internal sealed class VerificationMonitorFeature : IDisposable
     {
         DailyRoutines,
         NekoVerifier,
+        KodakkuAssist,
+        AeAssist,
         OmniToolbox,
     }
 
