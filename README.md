@@ -1,6 +1,6 @@
 # VerificationMonitor——插件验证监控
 
-VerificationMonitor 是一款基于 Dalamud 框架的《最终幻想14》插件，用于监控已加载插件的验证到期状态并自动启动 AEAssist。插件提取自 Keita 工具箱，将 AEAssist 启动自动化与插件验证监控两个功能整合为独立插件，当前版本为 0.0.2.0。
+VerificationMonitor 是一款基于 Dalamud 框架的《最终幻想14》插件，用于监控已加载插件的验证到期状态并自动启动 AEAssist。插件提取自 Keita 工具箱，将 AEAssist 启动自动化与插件验证监控两个功能整合为独立插件，当前版本为 0.1.0.0。
 
 ## 主要功能
 
@@ -28,7 +28,7 @@ VerificationMonitor/
 ├── Plugin.Ui.cs                      设置窗口绘制与 UI 辅助方法（换行文本、帮助提示、功能开关）
 ├── Configuration.cs                  插件配置（AEAssistStartupSettings + VerificationMonitorSettings）
 ├── AeAssistStartupFeature.cs         AEAssist 启动自动化：Loader 检测、更新、加载与验证码提交
-├── VerificationMonitorFeature.cs     验证到期监控：反射读取、DTR 状态点、到期提醒与 Discord 入口
+├── VerificationMonitorFeature.cs     验证到期监控：反射读取、DTR 状态点、到期提醒与验证入口
 └── VerificationMonitor.json          Dalamud 插件清单
 ```
 
