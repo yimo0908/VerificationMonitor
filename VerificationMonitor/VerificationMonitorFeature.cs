@@ -1348,10 +1348,22 @@ internal sealed class VerificationMonitorFeature : IDisposable
         const BindingFlags flags =
             BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
         var result = auth.GetProperty("Result", flags)?.GetValue(null) as string;
-        var expiry = ReadKodakkuExpiry(auth);
-        if (expiry != null)
+        var expiries = new List<DateTimeOffset>();
+        if (ReadKodakkuExpiry(auth) is { } authExpiry)
+            expiries.Add(authExpiry);
+
+        var offlineCode = assembly.GetType("KodakkuAssist.Module.Verify.OfflineCode", false);
+        if (offlineCode != null &&
+            ReadStaticBool(offlineCode, "Active") == true &&
+            ToUnixExpiry(offlineCode.GetProperty("ExpiresAt", flags)?.GetValue(null)) is { } offlineExpiry)
         {
-            return expiry.Value.Year >= DateTimeOffset.UtcNow.Year + 20
+            expiries.Add(offlineExpiry);
+        }
+
+        if (expiries.Count > 0)
+        {
+            var expiry = expiries.Max();
+            return expiry.Year >= DateTimeOffset.UtcNow.Year + 20
                 ? new ExpiryReadResult(null, IsIndefinite: true)
                 : new ExpiryReadResult(expiry);
         }
