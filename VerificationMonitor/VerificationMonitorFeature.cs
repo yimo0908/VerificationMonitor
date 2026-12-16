@@ -754,12 +754,17 @@ internal sealed class VerificationMonitorFeature : IDisposable
             return;
         }
 
-        var due = states
+        var dueStates = states
             .Where(state => IsTargetInstalled(state.Target))
             .Where(state =>
                 (state.Status is VerificationStatus.Known or VerificationStatus.Cached) &&
                 state.ExpiresAt != null &&
                 state.ExpiresAt.Value - now <= WarningThreshold)
+            .ToArray();
+        if (dueStates.Length == 0)
+            return;
+
+        var newlyDue = dueStates
             .Where(state =>
             {
                 var expiryKey = state.ExpiresAt!.Value.ToUnixTimeSeconds();
@@ -769,19 +774,28 @@ internal sealed class VerificationMonitorFeature : IDisposable
                        notifiedExpiry != expiryKey;
             })
             .ToArray();
-        if (due.Length == 0)
+        if (newlyDue.Length == 0)
             return;
 
+        // 提醒内容覆盖所有当前已到期/即将到期的插件。
+        // 只列出 newlyDue 会让先前列已提醒过的到期插件在本次提醒中消失，
+        // 表现为“多个插件过期却只提示了一个”。
         var details = string.Join(
-            "；",
-            due.Select(state =>
+            "；\n",
+            dueStates.Select(state =>
             {
                 var remaining = state.ExpiresAt!.Value - now;
                 return remaining <= TimeSpan.Zero
                     ? $"{state.Target.DisplayName} 已过期"
                     : $"{state.Target.DisplayName} 剩余 {FormatRemaining(remaining)}";
             }));
-        var message = $"插件验证提醒：{details}";
+        var message = $"插件验证提醒：\n{details}";
+
+        Plugin.Log.Information(
+            "Sending verification reminder for {Count} due plugins ({NewCount} newly due): {Details}",
+            dueStates.Length,
+            newlyDue.Length,
+            details);
 
         if (settings.NotifyWithDalamud)
         {
@@ -798,7 +812,7 @@ internal sealed class VerificationMonitorFeature : IDisposable
         if (settings.NotifyWithChat)
             Plugin.Chat.Print($"[Verification Monitor] {message}");
 
-        foreach (var state in due)
+        foreach (var state in newlyDue)
         {
             settings.LastNotifiedExpiryUnixSeconds[state.Target.InternalName] =
                 state.ExpiresAt!.Value.ToUnixTimeSeconds();
