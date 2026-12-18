@@ -18,30 +18,14 @@ public sealed partial class Plugin
             return;
         }
 
-        DrawDisabledWrapped("AEAssist 启动自动化与插件验证监控；修改后立即保存。");
+        DrawDisabledWrapped("插件验证监控；修改后立即保存。");
         ImGui.Separator();
         ImGui.Spacing();
 
-        if (aeAssistStartupFeature != null)
-        {
-            aeAssistStartupFeature.DrawSettings();
-            ImGui.Separator();
-        }
-        else
-        {
-            DrawUnavailable("AEAssist 启动自动化");
-            ImGui.Separator();
-        }
-
         if (verificationMonitorFeature != null)
-        {
-            if (ImGui.CollapsingHeader("插件验证监控", ImGuiTreeNodeFlags.DefaultOpen))
-                verificationMonitorFeature.DrawSettings();
-        }
+            verificationMonitorFeature.DrawSettings();
         else
-        {
             DrawUnavailable("插件验证监控");
-        }
 
         ImGui.End();
     }

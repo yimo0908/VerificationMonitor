@@ -23,7 +23,6 @@ public sealed partial class Plugin : IDalamudPlugin
 
     internal static Configuration Config { get; private set; } = null!;
 
-    private AeAssistStartupFeature? aeAssistStartupFeature;
     private VerificationMonitorFeature? verificationMonitorFeature;
     private bool windowOpen;
 
@@ -34,15 +33,14 @@ public sealed partial class Plugin : IDalamudPlugin
 
         PluginInterface.UiBuilder.Draw += DrawWindow;
         PluginInterface.UiBuilder.OpenConfigUi += OpenWindow;
-        PluginInterface.UiBuilder.OpenMainUi += OpenWindow;
+        PluginInterface.UiBuilder.OpenMainUi += OpenVerificationEntry;
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
             HelpMessage = "打开 Verification Monitor 设置。",
         });
 
-        aeAssistStartupFeature = CreateFeature("AEAssist startup automation", () => new AeAssistStartupFeature());
-        verificationMonitorFeature = CreateFeature("plugin verification monitor", () => new VerificationMonitorFeature());
+        verificationMonitorFeature = CreateFeature("plugin verification monitor", () => new VerificationMonitorFeature(OpenWindow));
 
         Framework.Update += OnFrameworkUpdate;
 
@@ -53,12 +51,11 @@ public sealed partial class Plugin : IDalamudPlugin
     {
         Framework.Update -= OnFrameworkUpdate;
         CommandManager.RemoveHandler(CommandName);
-        PluginInterface.UiBuilder.OpenMainUi -= OpenWindow;
+        PluginInterface.UiBuilder.OpenMainUi -= OpenVerificationEntry;
         PluginInterface.UiBuilder.OpenConfigUi -= OpenWindow;
         PluginInterface.UiBuilder.Draw -= DrawWindow;
 
         verificationMonitorFeature?.Dispose();
-        aeAssistStartupFeature?.Dispose();
 
         Log.Information("Verification Monitor disabled.");
     }
@@ -78,6 +75,8 @@ public sealed partial class Plugin : IDalamudPlugin
     private void OnCommand(string _, string __) => windowOpen = true;
 
     private void OpenWindow() => windowOpen = true;
+
+    private void OpenVerificationEntry() => verificationMonitorFeature?.OpenVerificationEntry();
 
     private static T? CreateFeature<T>(string name, Func<T> factory)
         where T : class, IDisposable

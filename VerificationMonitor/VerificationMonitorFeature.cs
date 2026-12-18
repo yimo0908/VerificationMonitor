@@ -27,13 +27,6 @@ internal sealed class VerificationMonitorFeature : IDisposable
     private static readonly VerificationTarget[] Targets =
     [
         new(
-            "AEAssist",
-            "AEAssistV3",
-            ReaderKind.AeAssist,
-            "认证频道",
-            "discord://-/channels/1191648233454313482/1317876027698974761",
-            "https://discord.com/channels/1191648233454313482/1317876027698974761"),
-        new(
             "Daily Routines",
             "DailyRoutines",
             ReaderKind.DailyRoutines,
@@ -84,6 +77,7 @@ internal sealed class VerificationMonitorFeature : IDisposable
             "https://discord.com/channels/1456729574330077206/1530517955106832414"),
     ];
 
+    private readonly Action openSettings;
     private readonly IDtrBarEntry entry;
     private readonly HashSet<string> loggedErrors = new(StringComparer.Ordinal);
     private IReadOnlyList<VerificationState> states = [];
@@ -93,10 +87,17 @@ internal sealed class VerificationMonitorFeature : IDisposable
     private const string KodakkuVerifyTabName = "VerifyTabName";
     private int pendingKodakkuFrames;
 
-    public VerificationMonitorFeature()
+    public VerificationMonitorFeature(Action openSettings)
     {
+        this.openSettings = openSettings;
         entry = Plugin.DtrBar.Get(EntryName);
-        entry.OnClick = _ => OpenDiscordWindow();
+        entry.OnClick = e =>
+        {
+            if (e.ClickType == MouseClickType.Right)
+                openSettings();
+            else
+                OpenVerificationEntry();
+        };
         Plugin.PluginInterface.UiBuilder.Draw += DrawDiscordWindow;
         Refresh();
     }
@@ -133,7 +134,8 @@ internal sealed class VerificationMonitorFeature : IDisposable
         Plugin.DrawHelp(
             "统一读取已加载插件的验证到期时间，不提交验证码或执行自动验证。每 30 秒刷新一次；到期前 2 天只提醒一次，同一到期时间不会重复提醒。\n" +
             "绿：正常　黄：2 天内到期　红：已过期　灰：状态不完整。\n" +
-            "点击服务器信息栏状态点可打开验证入口。Kodakku Assist 打开游戏内认证页，其他插件打开 Discord。");
+            "左键点击服务器信息栏状态点可打开验证入口，右键点击打开设置界面。" +
+            "Kodakku Assist 打开游戏内认证页，其他插件打开 Discord。");
 
         DrawCheckbox(
             "在服务器信息栏显示状态点",
@@ -161,7 +163,7 @@ internal sealed class VerificationMonitorFeature : IDisposable
             Refresh();
         ImGui.SameLine();
         if (ImGui.Button("打开验证入口"))
-            OpenDiscordWindow();
+            OpenVerificationEntry();
         if (lastRefreshAt != DateTimeOffset.MinValue)
         {
             ImGui.SameLine();
@@ -173,7 +175,7 @@ internal sealed class VerificationMonitorFeature : IDisposable
             DrawState(state);
     }
 
-    private void OpenDiscordWindow()
+    internal void OpenVerificationEntry()
     {
         Refresh();
         discordWindowOpen = true;
@@ -801,18 +803,13 @@ internal sealed class VerificationMonitorFeature : IDisposable
 
         try
         {
-            var assemblyName = target.Reader == ReaderKind.AeAssist
-                ? "AEAssist"
-                : target.InternalName;
             var assemblyCandidates = AppDomain.CurrentDomain.GetAssemblies()
                 .Where(candidate => candidate.GetName().Name?.Equals(
-                    assemblyName,
+                    target.InternalName,
                     StringComparison.OrdinalIgnoreCase) == true)
                 .OrderByDescending(candidate => candidate.GetName().Version)
                 .ToArray();
-            var assembly = target.Reader == ReaderKind.AeAssist
-                ? assemblyCandidates.FirstOrDefault()
-                : assemblyCandidates.FirstOrDefault(candidate =>
+            var assembly = assemblyCandidates.FirstOrDefault(candidate =>
                       GetPluginInstance(exposedPlugin, candidate) != null) ??
                   assemblyCandidates.FirstOrDefault();
             if (assembly == null)
@@ -824,7 +821,6 @@ internal sealed class VerificationMonitorFeature : IDisposable
                 ReaderKind.NekoVerifier => ReadNekoVerifier(assembly) ??
                                             ReadUpdatedNekoAuth(assembly, exposedPlugin),
                 ReaderKind.KodakkuAssist => ReadKodakkuAssist(assembly),
-                ReaderKind.AeAssist => ReadAeAssist(assembly),
                 ReaderKind.OmniToolbox => ReadOmniToolbox(assembly, exposedPlugin),
                 _ => null,
             };
@@ -1261,83 +1257,6 @@ internal sealed class VerificationMonitorFeature : IDisposable
         expiry.Year >= DateTimeOffset.Now.Year + 20
             ? new ExpiryReadResult(null, true)
             : new ExpiryReadResult(expiry);
-
-    private static ExpiryReadResult? ReadAeAssist(Assembly assembly)
-    {
-        const BindingFlags flags =
-            BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-        var holder = SafeGetTypes(assembly).FirstOrDefault(type =>
-            type.Namespace == "AEAssist.Verify" &&
-            type.GetField("Instance", flags)?.FieldType == type &&
-            type.GetField("VerifyResponse", flags) != null);
-        var instance = holder?.GetField("Instance", flags)?.GetValue(null);
-        var response = holder == null || instance == null
-            ? null
-            : holder.GetField("VerifyResponse", flags)?.GetValue(instance);
-        var expireTime = response?.GetType().GetProperty("ExpireTime", flags)?.GetValue(response);
-        var expiry = ToUnixExpiry(expireTime);
-        if (expiry == null && expireTime is long ticks && ticks > 1_000_000_000_000_000L)
-        {
-            try
-            {
-                var date = new DateTime(ticks, DateTimeKind.Utc);
-                if (date.Year >= 2000)
-                    expiry = new DateTimeOffset(date);
-            }
-            catch (ArgumentOutOfRangeException)
-            {
-            }
-        }
-
-        if (expiry != null)
-        {
-            return expiry.Value.Year >= DateTimeOffset.UtcNow.Year + 20
-                ? new ExpiryReadResult(null, IsIndefinite: true)
-                : new ExpiryReadResult(expiry);
-        }
-
-        return ReadAeVerifiedFlag(assembly);
-    }
-
-    private static ExpiryReadResult? ReadAeVerifiedFlag(Assembly assembly)
-    {
-        var resolve = assembly.GetType("AEAssist.Core", false)
-            ?.GetMethods(BindingFlags.Public | BindingFlags.Static)
-            .FirstOrDefault(method =>
-                method.Name == "Resolve" &&
-                method.IsGenericMethodDefinition &&
-                method.GetParameters().Length == 0);
-        var verifierType = SafeGetTypes(assembly).FirstOrDefault(type =>
-            type.Namespace == "AEAssist.Verify" &&
-            type.GetProperty(
-                "Verified",
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-                ?.PropertyType == typeof(bool) &&
-            type.GetField(
-                "Requesting",
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-                ?.FieldType == typeof(bool));
-        if (resolve == null || verifierType == null)
-            return null;
-
-        object? verifier;
-        try
-        {
-            verifier = resolve.MakeGenericMethod(verifierType).Invoke(null, null);
-        }
-        catch (Exception)
-        {
-            return null;
-        }
-
-        var verified = verifierType.GetProperty(
-                "Verified",
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-            ?.GetValue(verifier) as bool?;
-        return verified == true
-            ? new ExpiryReadResult(null, IsValidWithoutExpiry: true)
-            : null;
-    }
 
     private static ExpiryReadResult? ReadKodakkuAssist(Assembly assembly)
     {
@@ -1856,7 +1775,6 @@ internal sealed class VerificationMonitorFeature : IDisposable
         DailyRoutines,
         NekoVerifier,
         KodakkuAssist,
-        AeAssist,
         OmniToolbox,
     }
 
